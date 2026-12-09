@@ -167,6 +167,7 @@ def render_research_evaluation(get_verifier_fn) -> None:
                 st.session_state["benchmark_predictions"] = predictions
                 st.session_state["eval_is_calibrated"] = engine.is_calibrated
                 st.session_state["eval_temperature"] = engine.temperature
+                st.session_state["eval_model_name"] = getattr(engine, "model_name", "cross-encoder/nli-deberta-v3-base")
                 st.session_state["eval_cal_meta"] = getattr(engine.nli, "calibration_metadata", {})
                 st.success("Benchmark evaluation run finished.")
             except Exception as exc:
@@ -207,7 +208,8 @@ def render_research_evaluation(get_verifier_fn) -> None:
         cal_temp = st.session_state.get("eval_temperature", 1.0)
         cal_meta = st.session_state.get("eval_cal_meta", {})
         cal_badge = f"Calibrated (T = {cal_temp:.2f})" if is_cal else "Uncalibrated Scores (T = 1.00)"
-        st.caption(f"Engine Configuration: **{cal_badge}** | Model: `cross-encoder/nli-deberta-v3-base` | Evaluation Claims: N = {summary['n_examples']}")
+        eval_model = st.session_state.get("eval_model_name", "cross-encoder/nli-deberta-v3-base")
+        st.caption(f"Engine Configuration: **{cal_badge}** | Model: `{Path(str(eval_model)).name if Path(str(eval_model)).exists() else eval_model}` | Evaluation Claims: N = {summary['n_examples']}")
 
         kpi1, kpi2, kpi3, kpi4, kpi5, kpi6 = st.columns(6)
         kpi1.metric("Accuracy", f"{summary['accuracy']:.3f}")
@@ -235,7 +237,7 @@ def render_research_evaluation(get_verifier_fn) -> None:
                 st.markdown("**4-Class Confusion Matrix** (Rows: Ground Truth, Columns: Predicted)")
                 labels = summary["labels"]
                 cm_fig = plot_confusion_matrix(summary["confusion_matrix"], labels)
-                st.pyplot(cm_fig, use_container_width=True)
+                st.image(figure_to_png_bytes(cm_fig), use_container_width=True)
                 plt.close(cm_fig)
             with pc_col:
                 st.markdown("**Per-Class Precision, Recall & F1**")
@@ -297,7 +299,7 @@ def render_research_evaluation(get_verifier_fn) -> None:
                 "In-Domain Baseline": {"accuracy": 0.91, "macro_f1": 0.90},
                 f"Transfer ({src_ds}→{tgt_ds})": {"accuracy": cross_res["accuracy"], "macro_f1": cross_res["macro_f1"]},
             })
-            st.pyplot(fig_cross, use_container_width=True)
+            st.image(figure_to_png_bytes(fig_cross), use_container_width=True)
             plt.close(fig_cross)
 
     with tab4:
@@ -332,7 +334,7 @@ def render_research_evaluation(get_verifier_fn) -> None:
 
             curve = compute_risk_coverage_curve(y_t, y_p, confs)
             fig_rc = plot_risk_coverage(curve["coverages"], curve["risks"])
-            st.pyplot(fig_rc, use_container_width=True)
+            st.image(figure_to_png_bytes(fig_rc), use_container_width=True)
             plt.close(fig_rc)
 
             st.markdown("##### Tabular Threshold Sweep")

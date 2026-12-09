@@ -21,8 +21,8 @@ def render_dashboard() -> None:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Pretrained Baseline", "DeBERTa-v3", "cross-encoder")
     col2.metric("Project Checkpoints", len(ckpts), f"{len(ckpts)} fine-tuned")
-    col3.metric("Verification Status", "96/96 Passing", "Automated Tests")
-    col4.metric("Offline Ready", "Local Weights", "Air-Gapped")
+    col3.metric("Verification Status", "139/139 Passing", "Automated Tests")
+    col4.metric("Upload & Latency", "1024 MB / File", "Batched NLI + Cache")
 
     st.markdown("---")
     st.markdown("### Workspaces & Capabilities")

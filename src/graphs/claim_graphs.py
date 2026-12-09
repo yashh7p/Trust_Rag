@@ -233,14 +233,21 @@ def plot_individual_model_comparison(baseline_results: Sequence[dict], proposed_
     width = 0.35
 
     fig, ax = plt.subplots(figsize=(max(6.5, len(claim_ids) * 1.1), 4.2), dpi=120, layout="constrained")
-    ax.bar(x - width/2, b_confs, width, label="Baseline (DeBERTa)", color="#3b82f6", edgecolor="#0f172a", linewidth=0.5)
-    ax.bar(x + width/2, p_confs, width, label="Project Model", color="#8b5cf6", edgecolor="#0f172a", linewidth=0.5)
+    b_bars = ax.bar(x - width/2, b_confs, width, label="Baseline (DeBERTa)", color="#3b82f6", edgecolor="#0f172a", linewidth=0.5)
+    p_bars = ax.bar(x + width/2, p_confs, width, label="Project Model", color="#8b5cf6", edgecolor="#0f172a", linewidth=0.5)
+
+    for bar, conf in zip(b_bars, b_confs):
+        ax.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 0.02, f"{conf:.2f}",
+                ha="center", va="bottom", fontsize=8, fontweight="bold", color="#1e3a8a")
+    for bar, conf in zip(p_bars, p_confs):
+        ax.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 0.02, f"{conf:.2f}",
+                ha="center", va="bottom", fontsize=8, fontweight="bold", color="#4c1d95")
 
     ax.set_ylabel("Confidence Score", fontsize=9, fontweight="bold", color="#1e293b")
     ax.set_xlabel("Claim", fontsize=9, fontweight="bold", color="#1e293b")
     ax.set_xticks(x)
     ax.set_xticklabels(claim_ids)
-    ax.set_ylim(0, 1.20)
+    ax.set_ylim(0, 1.24)
     ax.set_title(f"Per-Claim Confidence Comparison: Baseline vs. Project Model (N = {n_claims})",
                  fontsize=10.5, fontweight="bold", color="#0f172a", pad=10)
     ax.legend(loc="upper right", fontsize=8.5, framealpha=0.85)

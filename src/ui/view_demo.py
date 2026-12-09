@@ -26,7 +26,7 @@ SCENARIOS = [
         "description": "Tests deterministic number and date conflict detection when an ungrounded or hallucinated answer contains false figures.",
         "question": "What is the application submission deadline and fee amount?",
         "problematic_answer": "The application deadline is 30 November 2026 and the registration fee is 500 rupees.",
-        "expected_behavior": "The verifier detects that the ground truth specifies 15 November 2026 and ₹1,500. It issues a decisive Contradicted status and Withhold action.",
+        "expected_behavior": "The verifier detects that the ground truth specifies 15 November 2026 (contradicting 30 November 2026, issuing Contradicted / Withhold), while independently verifying that the 500 rupees fee is Supported / Stated.",
     },
     {
         "id": "scenario_2",

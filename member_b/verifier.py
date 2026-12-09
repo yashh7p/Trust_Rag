@@ -99,6 +99,7 @@ class VerificationEngine:
                     "window_index": len(windows),
                     "start_token": 0,
                     "end_token": 0,
+                    "is_subwindow": True,
                 })
             passage = {
                 "chunk_id": chunk_id,
@@ -134,9 +135,11 @@ class VerificationEngine:
 
         per_passage = []
         for passage, rows in zip(normalized, passage_rows):
+            full_rows = [r for r in rows if not r["window"].get("is_subwindow")]
+            contra_pool = full_rows if full_rows else rows
             best_entail = max(rows, key=lambda r: r["scores"]["entailment"], default=None)
-            best_contra = max(rows, key=lambda r: r["scores"]["contradiction"], default=None)
-            best_neutral = max(rows, key=lambda r: r["scores"]["neutral"], default=None)
+            best_contra = max(contra_pool, key=lambda r: r["scores"]["contradiction"], default=None)
+            best_neutral = max(contra_pool, key=lambda r: r["scores"]["neutral"], default=None)
             per_passage.append({
                 "chunk_id": passage["chunk_id"],
                 "page": passage["page"],

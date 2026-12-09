@@ -291,8 +291,11 @@ def render_document_review(get_verifier_fn) -> None:
             if len(chunks) > 5:
                 st.caption(f"... and {len(chunks) - 5} more chunks.")
 
-    with st.expander(f"Retrieved Evidence Chunks ({len(output.get('retrieved_passages', []))})", expanded=False):
-        for p in output.get("retrieved_passages", []):
+    retrieved_passages = output.get("retrieved_passages", [])
+    with st.expander(f"Retrieved Evidence Chunks ({len(retrieved_passages)})", expanded=False):
+        if retrieved_passages and max((float(p.get("score", 0.0)) for p in retrieved_passages), default=0.0) <= 0.0:
+            st.info("No passage matched your query keywords/semantics (all retrieval scores are 0.000). These unmatched fallback chunks will be excluded from claim verification.")
+        for p in retrieved_passages:
             citation = format_citation(p)
             meth = p.get("retrieval_method", "retrieval")
             st.markdown(f"<span class='er-citation-tag'>{html.escape(citation)}</span> · **Score {p.get('score', 0.0):.3f}** · <em>{html.escape(meth)}</em>", unsafe_allow_html=True)
@@ -312,8 +315,8 @@ def render_document_review(get_verifier_fn) -> None:
     with ctrl_col1:
         enable_relevance = st.checkbox(
             "Apply Relevance Gating",
-            value=SETTINGS.enable_relevance_gate,
-            help="Filters candidate passages with semantic similarity < 0.30 before cross-encoder scoring.",
+            value=True,
+            help="Filters out irrelevant passages (semantic similarity < 0.30) before cross-encoder scoring so unrelated text does not trigger false contradictions.",
         )
     with ctrl_col2:
         use_calibration = st.checkbox(
@@ -349,6 +352,9 @@ def render_document_review(get_verifier_fn) -> None:
                 if not target_output.get("verification_inputs"):
                     q = target_output.get("question", "").strip() or "User Inquiry"
                     passages = target_output.get("retrieved_passages", [])
+                    # Only treat passages with positive retrieval signal (> 0.0) as candidate evidence;
+                    # zero-score fallback chunks must not trigger spurious NLI contradictions/conflicts.
+                    relevant_passages = [p for p in passages if float(p.get("score", 0.0)) > 0.0]
                     evidence = [
                         {
                             "chunk_id": p.get("chunk_id"),
@@ -358,14 +364,14 @@ def render_document_review(get_verifier_fn) -> None:
                             "score": float(p.get("score", 0.0)),
                             "paragraph": p.get("paragraph"),
                         }
-                        for p in passages
+                        for p in relevant_passages
                     ]
                     target_output["verification_inputs"] = [{
                         "claim_id": "C1 (Hypothesis)",
                         "claim": q,
                         "text": q,
                         "evidence": evidence,
-                        "passages": [p.get("text", "") for p in passages],
+                        "passages": [p.get("text", "") for p in relevant_passages],
                         "passage_refs": [],
                     }]
 
@@ -380,14 +386,52 @@ def render_document_review(get_verifier_fn) -> None:
                 st.session_state["verify_latency_s"] = verify_elapsed
 
                 if compare_baseline_mode:
-                    # Run verifier comparison variant
-                    alt_verified = verify_pipeline_output(
+                    # Compare genuine Baseline (uncalibrated pretrained DeBERTa, no numeric/relevance guards)
+                    # against the Proposed Project Model (fine-tuned checkpoint + calibration + guards).
+                    from member_b.config import MODEL_NAME
+                    from src.training.checkpoint_manager import CheckpointManager
+
+                    try:
+                        baseline_eng = get_verifier_fn(
+                            calibration_file=None,
+                            model_name=MODEL_NAME,
+                            enable_numeric_checks=False,
+                        )
+                    except TypeError:
+                        baseline_eng = get_verifier_fn(calibration_file=None)
+                    baseline_verified = verify_pipeline_output(
                         target_output,
-                        engine=engine,
-                        enable_relevance_gate=not enable_relevance,
+                        engine=baseline_eng,
+                        enable_relevance_gate=False,
                     )
-                    st.session_state["alt_verified_output"] = alt_verified
+
+                    ckpts = CheckpointManager().list_checkpoints()
+                    preferred_ckpt = next(
+                        (c for c in ckpts if "project_model" in c["name"].lower()),
+                        ckpts[0] if ckpts else None,
+                    )
+                    if preferred_ckpt:
+                        try:
+                            proposed_eng = get_verifier_fn(
+                                calibration_file="member_b/results/calibration_canonical_artifact.json",
+                                model_name=preferred_ckpt["path"],
+                                enable_numeric_checks=True,
+                            )
+                        except TypeError:
+                            proposed_eng = engine
+                    else:
+                        proposed_eng = engine
+                    proposed_verified = verify_pipeline_output(
+                        target_output,
+                        engine=proposed_eng,
+                        enable_relevance_gate=True,
+                    )
+                    st.session_state["baseline_compare_output"] = baseline_verified
+                    st.session_state["proposed_compare_output"] = proposed_verified
+                    st.session_state["alt_verified_output"] = baseline_verified
                 else:
+                    st.session_state.pop("baseline_compare_output", None)
+                    st.session_state.pop("proposed_compare_output", None)
                     st.session_state.pop("alt_verified_output", None)
 
                 st.success(f"Claim verification completed in {verify_elapsed:.2f}s.")
@@ -591,21 +635,44 @@ def render_document_review(get_verifier_fn) -> None:
         plt.close(fig3)
 
     with tab_g4:
-        st.markdown("##### Graphs 4 & 5: Baseline vs. Proposed Model Comparison")
+        st.markdown("##### Graphs 4 & 5: Baseline vs. Proposed Project Model Comparison")
+        base_cmp = st.session_state.get("baseline_compare_output")
+        prop_cmp = st.session_state.get("proposed_compare_output")
         alt_verified = st.session_state.get("alt_verified_output")
-        if alt_verified:
-            alt_results = alt_verified.get("verification_results", [])
+        if base_cmp and prop_cmp:
+            base_results = base_cmp.get("verification_results", [])
+            prop_results = prop_cmp.get("verification_results", [])
+        elif alt_verified:
+            base_results = alt_verified.get("verification_results", [])
+            prop_results = results
+        else:
+            base_results = []
+            prop_results = []
+
+        if base_results and prop_results:
+            st.caption("Comparing **Baseline** (`cross-encoder/nli-deberta-v3-base`, uncalibrated, no guards) vs. **Proposed Project Model** (Fine-tuned checkpoint, temperature-calibrated, with numeric & relevance guards).")
+            n_cmp = min(len(base_results), len(prop_results))
+            base_supp = sum(1 for r in base_results[:n_cmp] if r.get("status") == "supported")
+            prop_supp = sum(1 for r in prop_results[:n_cmp] if r.get("status") == "supported")
+            agree_cnt = sum(1 for b, p in zip(base_results[:n_cmp], prop_results[:n_cmp]) if b.get("status") == p.get("status"))
+            mean_base_conf = sum(float(r.get("confidence", 0.0)) for r in base_results[:n_cmp]) / max(1, n_cmp)
+            mean_prop_conf = sum(float(r.get("confidence", 0.0)) for r in prop_results[:n_cmp]) / max(1, n_cmp)
+            kc1, kc2, kc3, kc4 = st.columns(4)
+            kc1.metric("Baseline Supported", f"{base_supp}/{n_cmp}")
+            kc2.metric("Project Model Supported", f"{prop_supp}/{n_cmp}", f"{prop_supp - base_supp:+d} vs baseline")
+            kc3.metric("Status Agreement", f"{(agree_cnt / max(1, n_cmp)) * 100:.1f}%", f"{agree_cnt}/{n_cmp} claims")
+            kc4.metric("Avg Confidence Delta", f"{mean_prop_conf:.3f}", f"{mean_prop_conf - mean_base_conf:+.3f} vs baseline")
             col_g4, col_g5 = st.columns(2)
             with col_g4:
                 st.markdown("**Graph 4: Model Agreement Analysis**")
-                fig4 = plot_model_agreement(results, alt_results)
+                fig4 = plot_model_agreement(base_results, prop_results)
                 g4_png = figure_to_png_bytes(fig4)
                 st.image(g4_png, use_container_width=True)
                 st.download_button("Download Graph 4 (PNG)", g4_png, "model_agreement.png", "image/png", key="dl_g4")
                 plt.close(fig4)
             with col_g5:
                 st.markdown("**Graph 5: Side-by-Side Per-Claim Confidence**")
-                fig5 = plot_individual_model_comparison(results, alt_results)
+                fig5 = plot_individual_model_comparison(base_results, prop_results)
                 g5_png = figure_to_png_bytes(fig5)
                 st.image(g5_png, use_container_width=True)
                 st.download_button("Download Graph 5 (PNG)", g5_png, "model_comparison.png", "image/png", key="dl_g5")

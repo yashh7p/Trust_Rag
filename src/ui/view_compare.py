@@ -113,49 +113,55 @@ def render_model_comparison(get_verifier_fn) -> None:
         if run_mode_a:
             with st.spinner("Evaluating both verifier models across all test claims..."):
                 try:
+                    from member_b.config import MODEL_NAME
                     examples = parse_benchmark_dataset(df_test)
-                    engine_base = get_verifier_fn()
+                    try:
+                        engine_base = get_verifier_fn(calibration_file=None, model_name=MODEL_NAME, enable_numeric_checks=False)
+                    except TypeError:
+                        engine_base = get_verifier_fn(calibration_file=None)
 
-                    # Load proposed engine
+                    # Load proposed engine (cached via get_verifier_fn when supported)
                     if project_model_path:
-                        from member_b.verifier import VerificationEngine
-                        engine_prop = VerificationEngine(model_name=project_model_path)
+                        try:
+                            engine_prop = get_verifier_fn(model_name=project_model_path, enable_numeric_checks=True)
+                        except TypeError:
+                            from member_b.verifier import VerificationEngine
+                            engine_prop = VerificationEngine(model_name=project_model_path)
                     else:
                         engine_prop = engine_base
 
-                    b_preds, p_preds = [], []
-                    b_actions, p_actions = [], []
-                    b_latencies, p_latencies = [], []
-                    b_confs, p_confs = [], []
-                    y_true = []
+                    y_true = [ex["true_label"] for ex in examples]
+                    batch_items = [(ex["claim"], ex["evidence_passages"]) for ex in examples]
 
-                    for ex in examples:
-                        c = ex["claim"]
-                        ev = ex["evidence_passages"]
-                        truth = ex["true_label"]
-                        y_true.append(truth)
+                    t_b = time.perf_counter()
+                    if hasattr(engine_base, "verify_claims_batch"):
+                        b_results = engine_base.verify_claims_batch(batch_items)
+                    else:
+                        b_results = [engine_base.verify_claim(c, ev) for c, ev in batch_items]
+                    b_total_ms = (time.perf_counter() - t_b) * 1000.0
+                    b_avg_ms = b_total_ms / max(1, len(examples))
 
-                        # Baseline
-                        t0 = time.perf_counter()
-                        r_b = engine_base.verify_claim(c, ev)
-                        b_latencies.append((time.perf_counter() - t0) * 1000.0)
-                        b_preds.append(r_b["status"])
-                        b_actions.append(r_b["action"])
-                        b_confs.append(float(r_b["confidence"]))
+                    t_p = time.perf_counter()
+                    if hasattr(engine_prop, "verify_claims_batch"):
+                        p_results = engine_prop.verify_claims_batch(batch_items)
+                    else:
+                        p_results = [engine_prop.verify_claim(c, ev) for c, ev in batch_items]
+                    p_total_ms = (time.perf_counter() - t_p) * 1000.0
+                    p_avg_ms = p_total_ms / max(1, len(examples))
 
-                        # Proposed
-                        t0 = time.perf_counter()
-                        r_p = engine_prop.verify_claim(c, ev)
-                        p_latencies.append((time.perf_counter() - t0) * 1000.0)
-                        p_preds.append(r_p["status"])
-                        p_actions.append(r_p["action"])
-                        p_confs.append(float(r_p["confidence"]))
+                    b_preds = [r["status"] for r in b_results]
+                    b_actions = [r["action"] for r in b_results]
+                    b_confs = [float(r["confidence"]) for r in b_results]
+
+                    p_preds = [r["status"] for r in p_results]
+                    p_actions = [r["action"] for r in p_results]
+                    p_confs = [float(r["confidence"]) for r in p_results]
 
                     metrics_b = compute_evaluation_metrics(y_true, b_preds, actions=b_actions)
-                    metrics_b["avg_latency_ms"] = float(np.mean(b_latencies))
+                    metrics_b["avg_latency_ms"] = float(b_avg_ms)
 
                     metrics_p = compute_evaluation_metrics(y_true, p_preds, actions=p_actions)
-                    metrics_p["avg_latency_ms"] = float(np.mean(p_latencies))
+                    metrics_p["avg_latency_ms"] = float(p_avg_ms)
 
                     st.session_state["mode_a_results"] = {
                         "metrics_baseline": metrics_b,
@@ -211,7 +217,7 @@ def render_model_comparison(get_verifier_fn) -> None:
                     "Baseline": mb,
                     "Project Model": mp,
                 })
-                st.pyplot(fig_bars, use_container_width=True)
+                st.image(figure_to_png_bytes(fig_bars), use_container_width=True)
                 plt.close(fig_bars)
 
             with col_v2:
@@ -222,7 +228,7 @@ def render_model_comparison(get_verifier_fn) -> None:
                 st.metric("Model Agreement Rate", f"{agree_pct:.1f}%", f"{n_agree}/{total} claims agree")
 
                 cm_p = plot_confusion_matrix(mp["confusion_matrix"], LABELS, title="Project Model Confusion Matrix")
-                st.pyplot(cm_p, use_container_width=True)
+                st.image(figure_to_png_bytes(cm_p), use_container_width=True)
                 plt.close(cm_p)
 
     with tab_mode_b:
@@ -253,11 +259,18 @@ def render_model_comparison(get_verifier_fn) -> None:
         if run_mode_b:
             with st.spinner("Executing end-to-end RAG pipeline with both verification models..."):
                 try:
+                    from member_b.config import MODEL_NAME
                     doc_path = Path(demo_docs[chosen_doc_name])
-                    engine_base = get_verifier_fn()
+                    try:
+                        engine_base = get_verifier_fn(calibration_file=None, model_name=MODEL_NAME, enable_numeric_checks=False)
+                    except TypeError:
+                        engine_base = get_verifier_fn(calibration_file=None)
                     if project_model_path:
-                        from member_b.verifier import VerificationEngine
-                        engine_prop = VerificationEngine(model_name=project_model_path)
+                        try:
+                            engine_prop = get_verifier_fn(model_name=project_model_path, enable_numeric_checks=True)
+                        except TypeError:
+                            from member_b.verifier import VerificationEngine
+                            engine_prop = VerificationEngine(model_name=project_model_path)
                     else:
                         engine_prop = engine_base
 

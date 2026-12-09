@@ -32,9 +32,9 @@ def render_methodology() -> None:
             st.markdown("#### Phase A: Document Ingestion, Provenance & Retrieval (Member A)")
             st.markdown(
                 """
-                1. **Multi-Format Ingestion**: Supports text-based PDF (via PyMuPDF), Word DOCX (python-docx), and plain text. Ingestion extracts text with hierarchical structural metadata preserving exact page and paragraph indices.
-                2. **Sectioning & Sliding Window Chunking**: Text is segmented into chunks of 220 words with 40-word overlap, recording original page and paragraph provenance tags.
-                3. **Hybrid Sparse + Dense Retrieval**: Combines BM25 token matching with optional dense embedding cosine similarity (MiniLM) using reciprocal rank fusion to retrieve top-$k$ relevant evidence passages.
+                1. **Multi-Format Ingestion**: Supports text-based PDF (via PyMuPDF), Word DOCX (python-docx with OOXML XML fallback), and plain text up to 1024 MB per file with concurrent multi-file loading and page/paragraph provenance.
+                2. **Sectioning & Sliding Window Chunking**: Text is segmented into configurable word chunks (default 120 words with 30-word overlap, adjustable 50–400 words), preserving page boundaries for PDFs and merging consecutive paragraphs for TXT/DOCX.
+                3. **Hybrid Sparse + Dense Retrieval**: Combines cached TF-IDF (1–2 n-gram) lexical scoring with optional `all-MiniLM-L6-v2` dense embedding cosine similarity via min-max weighted fusion to retrieve top-$k$ evidence passages.
                 4. **Extractive Answer Generation & Offline Fallback**: Under offline settings, extracts high-relevance sentences from retrieved chunks. If no evidence meets the threshold, returns an explicit `no_evidence` status to prevent ungrounded claim hallucination.
                 5. **Claim Extraction**: Decomposes answers into discrete verifiable propositional claims, stripping hedges and non-factual discourse markers.
                 """
@@ -44,8 +44,8 @@ def render_methodology() -> None:
             st.markdown("#### Phase B: Cross-Encoder NLI & Evidence Aggregation (Member B)")
             st.markdown(
                 """
-                1. **Token Windowing with Sliding Overlap**: To prevent long-context truncation, long passages are broken into 128-token windows with 32-token overlap using DeBERTa tokenizers.
-                2. **DeBERTa-v3 NLI Cross-Encoder**: Evaluates (Premise, Hypothesis) pairs using `cross-encoder/nli-deberta-v3-base`. Produces 3-class logits for *Contradiction*, *Entailment*, and *Neutral*.
+                1. **Token Windowing with Sliding Overlap**: To prevent long-context truncation, passages are segmented into 240-token windows with 50-token overlap (`max_length=512`) using DeBERTa tokenizers, augmented with focused paragraph/sentence sub-windows for entailment recall.
+                2. **Batched DeBERTa-v3 NLI Cross-Encoder**: Evaluates (Premise, Hypothesis) pairs in a single batched pass with pair-level deduplication and caching using `cross-encoder/nli-deberta-v3-base` or fine-tuned project checkpoints. Produces 3-class logits for *Contradiction*, *Entailment*, and *Neutral*.
                 3. **Multi-Passage Evidence Pooling**: Computes the maximum entailment and contradiction scores across all passage windows to form a claim-level score profile.
                 4. **Deterministic Numeric & Date Conflict Detection**: Parses dates, monetary amounts, percentages, and cardinal integers from claims and evidence. Detects value mismatches in identical contexts.
                 5. **Temperature Scaling Calibration**: Scales raw logits via scalar $T$ fitted on a separate calibration dataset via negative log-likelihood minimization.
@@ -74,13 +74,13 @@ def render_methodology() -> None:
         matrix_data = [
             {
                 "Verification Status": "Supported",
-                "NLI Criteria": "Entailment score >= 0.50 and Contradiction < 0.50 with zero numeric conflicts.",
+                "NLI Criteria": "Entailment score >= 0.60 and Contradiction < 0.60 with zero numeric conflicts (High Confidence >= 0.80).",
                 "Safe Policy Action": "State",
                 "User-Facing Treatment": "Asserted normally in the composed answer with exact page/paragraph citations.",
             },
             {
                 "Verification Status": "Contradicted",
-                "NLI Criteria": "Contradiction score >= 0.50 or contextual date/number mismatch.",
+                "NLI Criteria": "Contradiction score >= 0.60 or contextual date/number mismatch.",
                 "Safe Policy Action": "Withhold",
                 "User-Facing Treatment": "Suppressed entirely from the answer. Explanatory notice citing contradiction is provided.",
             },

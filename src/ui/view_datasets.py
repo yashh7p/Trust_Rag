@@ -83,7 +83,8 @@ def render_datasets_view() -> None:
     with col_pie:
         if stats.label_distribution:
             import matplotlib.pyplot as plt
-            fig, ax = plt.subplots(figsize=(4, 2.5))
+            from src.graphs.export_utils import figure_to_png_bytes
+            fig, ax = plt.subplots(figsize=(4.4, 2.8), dpi=120, layout="constrained")
             colors = ["#22c55e", "#ef4444", "#94a3b8", "#f59e0b"]
             ax.pie(
                 list(stats.label_distribution.values()),
@@ -94,7 +95,7 @@ def render_datasets_view() -> None:
                 textprops={"fontsize": 8},
             )
             ax.axis("equal")
-            st.pyplot(fig, use_container_width=False)
+            st.image(figure_to_png_bytes(fig), use_container_width=False)
             plt.close(fig)
 
     # Full-width records preview

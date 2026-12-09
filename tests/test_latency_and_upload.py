@@ -116,3 +116,16 @@ def test_multi_document_skips_corrupt_file_with_warning():
     assert "valid.txt" in result["source"]
     assert any("Skipped 'broken.docx'" in w for w in result["warnings"])
     assert "December 20, 2026" in result["raw_answer"]
+
+
+def test_plot_individual_model_comparison_handles_zero_confidence():
+    import matplotlib.pyplot as plt
+    from src.graphs.claim_graphs import plot_individual_model_comparison
+
+    base = [{"claim_id": "C1", "confidence": 0.64, "status": "conflicting"}]
+    prop = [{"claim_id": "C1", "confidence": 0.0, "status": "insufficient"}]
+    fig = plot_individual_model_comparison(base, prop)
+    texts = [t.get_text() for t in fig.axes[0].texts]
+    assert "0.64" in texts
+    assert "0.00" in texts
+    plt.close(fig)

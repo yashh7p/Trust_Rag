@@ -38,7 +38,7 @@ def plot_model_comparison_bars(models_data: dict[str, dict]) -> plt.Figure:
     width = 0.18
     colors = ["#2563eb", "#059669", "#d97706", "#7c3aed"]
 
-    fig, ax = plt.subplots(figsize=(max(6.5, len(model_names) * 1.8), 4.2), dpi=120)
+    fig, ax = plt.subplots(figsize=(max(6.5, len(model_names) * 1.8), 4.2), dpi=120, layout="constrained")
 
     for i, (m_name, color) in enumerate(zip(metrics, colors)):
         offset = (i - 1.5) * width
@@ -56,7 +56,6 @@ def plot_model_comparison_bars(models_data: dict[str, dict]) -> plt.Figure:
     ax.set_title("Model Verification Performance Comparison", fontsize=11, fontweight="bold", color="#0f172a", pad=12)
     ax.legend(loc="upper right", fontsize=8.5, framealpha=0.9)
     ax.grid(axis="y", linestyle="--", alpha=0.3)
-    fig.tight_layout()
     return fig
 
 
@@ -66,7 +65,7 @@ def plot_confusion_matrix(cm: list[list[int]] | np.ndarray, labels: list[str], t
     if cm.size == 0 or len(labels) == 0:
         return _empty_figure("Empty confusion matrix.")
 
-    fig, ax = plt.subplots(figsize=(5.5, 4.8), dpi=120)
+    fig, ax = plt.subplots(figsize=(5.8, 5.0), dpi=120, layout="constrained")
     cax = ax.imshow(cm, interpolation="nearest", cmap="Blues")
     fig.colorbar(cax, ax=ax, fraction=0.046, pad=0.04)
 
@@ -86,7 +85,6 @@ def plot_confusion_matrix(cm: list[list[int]] | np.ndarray, labels: list[str], t
     ax.set_ylabel("True Ground Truth Label", fontsize=9.5, fontweight="bold", color="#1e293b")
     ax.set_xlabel("Predicted Verification Label", fontsize=9.5, fontweight="bold", color="#1e293b")
     ax.set_title(title, fontsize=11, fontweight="bold", color="#0f172a", pad=10)
-    fig.tight_layout()
     return fig
 
 
@@ -95,7 +93,7 @@ def plot_risk_coverage(coverages: Sequence[float], risks: Sequence[float], title
     if not coverages or not risks:
         return _empty_figure("No risk-coverage data points available.")
 
-    fig, ax = plt.subplots(figsize=(5.8, 3.8), dpi=120)
+    fig, ax = plt.subplots(figsize=(5.8, 3.8), dpi=120, layout="constrained")
     ax.plot(coverages, risks, marker="o", color="#2563eb", linewidth=2.0, markersize=5, label="System Policy Curve")
 
     ax.set_xlabel("Coverage (Fraction of Claims Answered / Stated)", fontsize=9, fontweight="bold", color="#1e293b")
@@ -105,7 +103,6 @@ def plot_risk_coverage(coverages: Sequence[float], risks: Sequence[float], title
     ax.set_xlim(-0.05, 1.05)
     ax.set_ylim(-0.05, max(1.0, max(risks) * 1.1 if risks else 1.0))
     ax.legend(loc="upper left", fontsize=8.5)
-    fig.tight_layout()
     return fig
 
 
@@ -133,7 +130,7 @@ def plot_reliability_diagram(probs: np.ndarray, labels: np.ndarray, n_bins: int 
             bin_accs.append(np.mean(accuracies[in_bin]))
             bin_sizes.append(np.sum(in_bin))
 
-    fig, ax = plt.subplots(figsize=(5.5, 4.2), dpi=120)
+    fig, ax = plt.subplots(figsize=(5.5, 4.2), dpi=120, layout="constrained")
     # Perfect calibration diagonal
     ax.plot([0, 1], [0, 1], linestyle="--", color="#64748b", label="Perfect Calibration")
 
@@ -148,7 +145,6 @@ def plot_reliability_diagram(probs: np.ndarray, labels: np.ndarray, n_bins: int 
     ax.set_title(title, fontsize=10.5, fontweight="bold", color="#0f172a", pad=10)
     ax.grid(True, linestyle="--", alpha=0.3)
     ax.legend(loc="upper left", fontsize=8)
-    fig.tight_layout()
     return fig
 
 
@@ -167,7 +163,7 @@ def plot_dataset_wise_comparison(dataset_metrics: dict[str, dict[str, float]]) -
     acc_vals = [float(dataset_metrics[d].get("accuracy", 0.0)) for d in datasets]
     f1_vals = [float(dataset_metrics[d].get("macro_f1", 0.0)) for d in datasets]
 
-    fig, ax = plt.subplots(figsize=(max(5.5, len(datasets) * 1.5), 3.8), dpi=120)
+    fig, ax = plt.subplots(figsize=(max(5.5, len(datasets) * 1.5), 4.0), dpi=120, layout="constrained")
     r1 = ax.bar(x - width/2, acc_vals, width, label="Accuracy", color="#2563eb", edgecolor="#0f172a", linewidth=0.5)
     r2 = ax.bar(x + width/2, f1_vals, width, label="Macro-F1", color="#059669", edgecolor="#0f172a", linewidth=0.5)
 
@@ -185,6 +181,5 @@ def plot_dataset_wise_comparison(dataset_metrics: dict[str, dict[str, float]]) -
     ax.set_title("Cross-Dataset Evaluation Metrics", fontsize=10.5, fontweight="bold", color="#0f172a", pad=10)
     ax.legend(loc="upper right", fontsize=8.5)
     ax.grid(axis="y", linestyle="--", alpha=0.3)
-    fig.tight_layout()
     return fig
 

@@ -33,7 +33,7 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
 @st.cache_resource(show_spinner=False)
-def _get_verifier(model_name: str | None = None, calibration_file: str | None = None):
+def _get_verifier(model_name: str | None = None, calibration_file: str | None = None, enable_numeric_checks: bool = True):
     """Load Member B VerificationEngine lazily with optional custom checkpoint and calibration."""
     from member_b.verifier import VerificationEngine
     from member_b.config import MODEL_NAME
@@ -42,7 +42,7 @@ def _get_verifier(model_name: str | None = None, calibration_file: str | None = 
     default_artifact = Path("member_b/results/calibration_canonical_artifact.json")
     cal_path = calibration_file if (calibration_file and Path(calibration_file).exists()) else (str(default_artifact) if default_artifact.exists() else None)
     try:
-        return VerificationEngine(model_name=target_model, calibration_file=cal_path)
+        return VerificationEngine(model_name=target_model, calibration_file=cal_path, enable_numeric_checks=enable_numeric_checks)
     except Exception as exc:
         raise RuntimeError(
             f"Failed to initialize VerificationEngine ({target_model}): {exc}. "
@@ -87,10 +87,14 @@ with st.sidebar:
     ckpt_mgr = CheckpointManager()
     ckpts = ckpt_mgr.list_checkpoints()
     model_choices = ["Baseline (cross-encoder/nli-deberta-v3-base)"] + [f"Fine-Tuned: {c['name']}" for c in ckpts]
+    default_model_idx = next(
+        (i + 1 for i, c in enumerate(ckpts) if "project_model" in c["name"].lower()),
+        1 if ckpts else 0,
+    )
     selected_model_label = st.selectbox(
         "Active Model",
         model_choices,
-        index=0,
+        index=default_model_idx,
         label_visibility="collapsed",
         help="Select the active verifier model used across review and demonstration workflows.",
     )
@@ -104,15 +108,17 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("**Engine Specifications**")
-    st.caption("• Architecture: Hybrid RAG + Cross-Encoder NLI")
+    st.caption("• Architecture: Hybrid RAG + Batched NLI")
     st.caption(f"• Active Model: `{Path(active_model_path).name if active_model_path else 'DeBERTa-v3 Baseline'}`")
     st.caption("• Ingestion: PyMuPDF, python-docx, TXT (No OCR)")
+    st.caption("• Upload Limit: 1024 MB / file (Multi-File)")
     st.caption("• Environment: Offline Execution Ready")
-    st.caption("• Automated Tests: 96+ Passing")
+    st.caption("• Automated Tests: 139/139 Passing")
 
 
-def verifier_factory(calibration_file: str | None = None):
-    return _get_verifier(model_name=active_model_path, calibration_file=calibration_file)
+def verifier_factory(calibration_file: str | None = None, model_name: str | None = None, enable_numeric_checks: bool = True):
+    target_model = model_name if model_name is not None else active_model_path
+    return _get_verifier(model_name=target_model, calibration_file=calibration_file, enable_numeric_checks=enable_numeric_checks)
 
 
 # Route to selected view
