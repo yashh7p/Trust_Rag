@@ -37,6 +37,9 @@ def extractive_answer_with_meta(question: str, passages: list[dict | str]) -> di
             overlap = len(query_terms & terms)
             score = overlap / max(1, len(query_terms))
             if score > 0:
+                # Prefer complete informative sentences over bare headings/captions
+                if sentence.endswith((".", "!", "?")) and len(sentence.split()) >= 6:
+                    score += 0.15
                 candidates.append((score, -passage_index, sentence, page, source))
     if not candidates:
         return {

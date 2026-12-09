@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import html
+import io
+import json
 import os
 import pandas as pd
 import streamlit as st
+
 
 
 def render_page_header(eyebrow: str, title: str, subtitle: str) -> None:
@@ -91,6 +94,50 @@ def generate_audit_csv(results: list[dict]) -> bytes:
             "evidence_pages": _sanitize_csv_cell(pages),
         })
     return pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
+
+
+def generate_audit_json(results: list[dict], metadata: dict | None = None) -> bytes:
+    """Generate structured audit JSON bytes for export."""
+    payload = {
+        "export_metadata": metadata or {},
+        "claims_count": len(results),
+        "claims": results,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def generate_audit_excel(results: list[dict]) -> bytes | None:
+    """Generate styled Excel workbook bytes for export using openpyxl."""
+    try:
+        import openpyxl
+    except ImportError:
+        return None
+
+    rows = []
+    for item in results:
+        ev_list = item.get("evidence", [])
+        sources = "; ".join(sorted({str(e.get("source")) for e in ev_list if e.get("source")}))
+        citations = "; ".join(sorted({format_citation(e) for e in ev_list if format_citation(e) != "Location unindexed"}))
+        pages = "; ".join(sorted({str(e.get("page")) for e in ev_list if e.get("page") is not None}))
+
+        rows.append({
+            "claim_id": item.get("claim_id", ""),
+            "claim": item.get("claim", ""),
+            "status": item.get("status", ""),
+            "action": item.get("action", ""),
+            "confidence": round(float(item.get("confidence", 0.0)), 4),
+            "reason": item.get("reason", ""),
+            "evidence_sources": sources,
+            "evidence_citations": citations,
+            "evidence_pages": pages,
+        })
+    df = pd.DataFrame(rows)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Audit Trail", index=False)
+    buf.seek(0)
+    return buf.getvalue()
+
 
 
 _PYARROW_AVAILABLE: bool | None = None

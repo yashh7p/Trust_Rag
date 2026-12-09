@@ -283,12 +283,12 @@ def test_pdf_page_limits_are_enforced(monkeypatch):
 def test_resolve_upload_limit_bytes(monkeypatch):
     from src.config import _resolve_upload_limit_bytes
 
-    # Default should be 25 MB
+    # Default should be 1024 MB (1 GB)
     monkeypatch.delenv("MAX_UPLOAD_SIZE_BYTES", raising=False)
     monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("DEPLOYMENT_TARGET", raising=False)
-    assert _resolve_upload_limit_bytes() == 25 * 1024 * 1024
+    assert _resolve_upload_limit_bytes() == 1024 * 1024 * 1024
 
     # Vercel flag should resolve to 4 MB (Vercel 4.5 MB request ceiling)
     monkeypatch.setenv("VERCEL", "1")

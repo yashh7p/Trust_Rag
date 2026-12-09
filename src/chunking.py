@@ -46,10 +46,13 @@ def chunk_text(text: str, chunk_size: int = 120, overlap: int = 30, *, source: s
 
 
 def chunk_document(sections, chunk_size: int = None, overlap: int = None) -> list[dict]:
-    """Chunk sections, preserving page boundaries for PDFs and paragraph boundaries for TXT/DOCX."""
+    """Chunk sections, preserving page boundaries for PDFs and merging consecutive paragraphs up to chunk_size for TXT/DOCX."""
     chunk_size = int(chunk_size or SETTINGS.chunk_size_words)
     overlap = int(overlap if overlap is not None else SETTINGS.chunk_overlap_words)
-    result = []
+    if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError("Require chunk_size > overlap >= 0")
+
+    grouped: list[tuple[str, int | None, int | None, list[str]]] = []
     for index, section in enumerate(sections or []):
         text = (section.get("text") or "").strip()
         if not text:
@@ -57,5 +60,22 @@ def chunk_document(sections, chunk_size: int = None, overlap: int = None) -> lis
         source = section.get("source", "unknown")
         page = section.get("page")
         paragraph = section.get("paragraph", index + 1 if page is None else None)
-        result.extend(chunk_text(text, chunk_size, overlap, source=source, page=page, paragraph=paragraph))
+        if grouped and grouped[-1][0] == source and grouped[-1][1] == page:
+            grouped[-1][3].append(text)
+        else:
+            grouped.append((source, page, paragraph, [text]))
+
+    result = []
+    for source, page, start_paragraph, texts in grouped:
+        combined_text = "\n\n".join(texts)
+        result.extend(
+            chunk_text(
+                combined_text,
+                chunk_size,
+                overlap,
+                source=source,
+                page=page,
+                paragraph=start_paragraph,
+            )
+        )
     return result

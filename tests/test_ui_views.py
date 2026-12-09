@@ -9,7 +9,10 @@ from src.ui.components import (
     action_badge_html,
     format_citation,
     generate_audit_csv,
+    generate_audit_json,
+    generate_audit_excel,
     is_pyarrow_available,
+
     render_safe_table,
     _sanitize_csv_cell,
 )
@@ -151,5 +154,38 @@ def test_csv_injection_formula_sanitization():
     assert _sanitize_csv_cell("\tTab") == "'\tTab"
     assert _sanitize_csv_cell("Normal text") == "Normal text"
     assert _sanitize_csv_cell(12345) == 12345
+
+
+def test_generate_audit_json_and_excel():
+    import json
+    results = [
+        {
+            "claim_id": "c_1",
+            "claim": "Water boils at 100 C.",
+            "status": "supported",
+            "action": "state",
+            "confidence": 0.998,
+            "reason": "Supported by text.",
+            "evidence": [
+                {"source": "doc.pdf", "page": 1, "text": "Water boils at 100 C."}
+            ]
+        }
+    ]
+    # Test JSON
+    json_bytes = generate_audit_json(results, metadata={"query": "boiling point"})
+    data = json.loads(json_bytes.decode("utf-8"))
+    assert data["claims_count"] == 1
+    assert data["claims"][0]["claim_id"] == "c_1"
+    assert data["export_metadata"]["query"] == "boiling point"
+
+    # Test Excel
+    excel_bytes = generate_audit_excel(results)
+    assert excel_bytes is not None
+    assert len(excel_bytes) > 0
+    # Verify openpyxl can read it back
+    df = pd.read_excel(pd.io.common.BytesIO(excel_bytes), sheet_name="Audit Trail")
+    assert len(df) == 1
+    assert df.loc[0, "claim_id"] == "c_1"
+
 
 

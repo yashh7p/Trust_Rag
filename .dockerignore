@@ -20,6 +20,11 @@ __pycache__/
 docs/screenshots/
 .coverage
 htmlcov/
+data/external/
+data/raw/
+models/finetuned/
+checkpoints/
+runs/
 *.bat
 *.zip
 

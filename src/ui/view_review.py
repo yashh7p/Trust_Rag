@@ -1,14 +1,25 @@
-"""Document Review View — Document Ingestion, Claim Extraction, and Verification."""
+"""Document Review View — Ingestion, Claim Extraction, Verification & Automatic Graphs."""
 from __future__ import annotations
 
 import html
 from pathlib import Path
+import time
+import pandas as pd
 import streamlit as st
+import matplotlib.pyplot as plt
 
 from src.config import SETTINGS
 from src.pipeline import run as run_pipeline
 from src.safe_composer import compose_safe_answer
 from src.verification_adapter import verify_pipeline_output
+from src.graphs.claim_graphs import (
+    plot_claim_confidences,
+    plot_category_distribution,
+    plot_evidence_distribution,
+    plot_model_agreement,
+    plot_individual_model_comparison,
+)
+from src.graphs.export_utils import figure_to_png_bytes, figure_to_pdf_bytes
 from .components import (
     render_page_header,
     render_empty_state,
@@ -16,6 +27,9 @@ from .components import (
     action_badge_html,
     format_citation,
     generate_audit_csv,
+    generate_audit_json,
+    generate_audit_excel,
+    render_safe_table,
 )
 
 
@@ -24,39 +38,153 @@ def render_document_review(get_verifier_fn) -> None:
     render_page_header(
         eyebrow="Document Intelligence & Claim Verification",
         title="Document Review",
-        subtitle="Ingest complex regulatory or institutional documents, extract factual claims, and verify groundedness using NLI cross-encoders.",
+        subtitle="Ingest complex regulatory or institutional documents, extract factual claims, verify groundedness with NLI cross-encoders, and inspect automatic analytical graphs.",
     )
 
-    # 1. Document Upload & Configuration
+    # Maintain multi-document store and widget reset state in session state
+    if "uploaded_doc_store" not in st.session_state:
+        st.session_state["uploaded_doc_store"] = {}
+    if "uploader_key" not in st.session_state:
+        st.session_state["uploader_key"] = 0
+    if "removed_doc_ids" not in st.session_state:
+        st.session_state["removed_doc_ids"] = set()
+
+    max_upload_mb = SETTINGS.max_upload_size_bytes / (1024 * 1024)
+    max_upload_mb_str = f"{max_upload_mb:.0f}" if max_upload_mb.is_integer() else f"{max_upload_mb:.1f}"
+
+    # 1. Document Upload & Management Section
     with st.container(border=True):
-        st.markdown("**1. Document Ingestion & Query**")
-        max_upload_mb = SETTINGS.max_upload_size_bytes / (1024 * 1024)
-        max_upload_mb_str = f"{max_upload_mb:.0f}" if max_upload_mb.is_integer() else f"{max_upload_mb:.1f}"
-        uploaded = st.file_uploader(
-            "Select a document (PDF, TXT, DOCX)",
-            type=["pdf", "txt", "docx"],
-            help=f"Text-based documents up to {max_upload_mb_str} MB. Scanned image PDFs without text layers will be reported clearly.",
-        )
+        st.markdown("**1. Document Upload & Document Management**")
+        upload_col1, upload_col2 = st.columns([3, 1], gap="medium")
+
+        with upload_col1:
+            uploaded_files = st.file_uploader(
+                f"Select documents (PDF, TXT, DOCX — up to {max_upload_mb_str} MB per file)",
+                type=["pdf", "txt", "docx"],
+                accept_multiple_files=True,
+                key=f"doc_uploader_{st.session_state['uploader_key']}",
+                help="Text-based documents only. Multiple files can be uploaded at once.",
+            )
+
+        with upload_col2:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("Clear All Documents", use_container_width=True):
+                st.session_state["uploaded_doc_store"] = {}
+                st.session_state["removed_doc_ids"] = set()
+                st.session_state["uploader_key"] += 1
+                st.session_state.pop("pipeline_output", None)
+                st.session_state.pop("verified_output", None)
+                st.session_state.pop("alt_verified_output", None)
+                st.session_state.pop("prep_latency_s", None)
+                st.session_state.pop("verify_latency_s", None)
+                st.rerun()
+
+        # Update document store (ignoring files explicitly removed in this uploader batch)
+        if uploaded_files:
+            removed_ids = st.session_state["removed_doc_ids"]
+            for f in uploaded_files:
+                fid = getattr(f, "file_id", f.name)
+                if fid in removed_ids:
+                    continue
+                if f.size > SETTINGS.max_upload_size_bytes:
+                    st.error(f"File '{f.name}' ({f.size / (1024*1024):.1f} MB) exceeds maximum allowed limit of {max_upload_mb_str} MB.")
+                else:
+                    st.session_state["uploaded_doc_store"][f.name] = f
+
+        # Display active documents list with individual removal
+        doc_store = st.session_state["uploaded_doc_store"]
+        if doc_store:
+            total_mb = sum(getattr(f, "size", 0) for f in doc_store.values()) / (1024 * 1024)
+            st.markdown(f"**Loaded Documents ({len(doc_store)} active • {total_mb:.2f} MB total):**")
+            cols_btn = st.columns(min(len(doc_store), 4))
+            for idx, (doc_name, doc_file) in enumerate(list(doc_store.items())):
+                sz_mb = doc_file.size / (1024 * 1024)
+                c_idx = idx % len(cols_btn)
+                with cols_btn[c_idx]:
+                    st.caption(f"📄 `{doc_name}` ({sz_mb:.2f} MB)")
+                    if st.button("Remove", key=f"remove_doc_{idx}_{doc_name}", help=f"Remove {doc_name}"):
+                        removed_f = doc_store.pop(doc_name, None)
+                        if removed_f is not None:
+                            st.session_state["removed_doc_ids"].add(getattr(removed_f, "file_id", doc_name))
+                        st.session_state.pop("pipeline_output", None)
+                        st.session_state.pop("verified_output", None)
+                        st.session_state.pop("alt_verified_output", None)
+                        st.rerun()
+        else:
+            st.caption("No documents currently loaded. Upload one or more documents above to begin.")
+
         st.caption(
-            "🔒 **In-Memory Session Privacy**: Uploaded documents and verification states are processed in memory and never written to permanent disk. "
-            "Reconnecting after an idle timeout or container restart may require re-uploading your document."
+            "🔒 **In-Memory Session Privacy**: Uploaded documents and verification states are processed in memory and never written to permanent disk."
         )
 
-        oversized = False
-        current_sig = f"{uploaded.name}_{uploaded.size}" if uploaded else None
-        if current_sig != st.session_state.get("active_doc_signature"):
-            st.session_state["active_doc_signature"] = current_sig
-            st.session_state.pop("pipeline_output", None)
-            st.session_state.pop("verified_output", None)
+    # 2. Configurable Chunking & Retrieval Controls
+    with st.container(border=True):
+        st.markdown("**2. Adjustable Chunking & Retrieval Configuration**")
+        cfg_col1, cfg_col2 = st.columns(2, gap="large")
 
-        if uploaded is not None:
-            size_mb = uploaded.size / (1024 * 1024)
-            if uploaded.size > SETTINGS.max_upload_size_bytes:
-                oversized = True
-                st.error(f"Uploaded file ({size_mb:.1f} MB) exceeds maximum allowed limit of {max_upload_mb_str} MB.")
-            else:
-                st.caption(f"Loaded: `{uploaded.name}` ({size_mb:.2f} MB)")
+        with cfg_col1:
+            st.markdown("##### Chunking Controls")
+            chunk_size = st.slider(
+                "Chunk Size (words)",
+                min_value=50,
+                max_value=1000,
+                value=int(SETTINGS.chunk_size_words),
+                step=10,
+                help="Determines the target length of individual text chunks extracted from documents.",
+            )
+            max_allowed_overlap = min(200, chunk_size - 10)
+            chunk_overlap = st.slider(
+                "Chunk Overlap (words)",
+                min_value=0,
+                max_value=max_allowed_overlap,
+                value=min(int(SETTINGS.chunk_overlap_words), max_allowed_overlap),
+                step=5,
+                help="Word overlap between successive chunks to preserve contextual boundary information.",
+            )
+            if chunk_overlap >= chunk_size:
+                st.error("Chunk overlap must be strictly smaller than chunk size.")
 
+        with cfg_col2:
+            st.markdown("##### Retrieval Controls")
+            retrieval_method_label = st.selectbox(
+                "Retrieval Algorithm",
+                [
+                    "Hybrid (BM25/TF-IDF + MiniLM Dense Embeddings)",
+                    "Lexical (BM25 / TF-IDF)",
+                    "Dense Semantic (MiniLM Cosine Similarity)",
+                ],
+                index=0,
+                help="Choose between lexical keyword matching, dense neural embeddings, or combined hybrid scoring.",
+            )
+            method_map = {
+                "Hybrid (BM25/TF-IDF + MiniLM Dense Embeddings)": "hybrid",
+                "Lexical (BM25 / TF-IDF)": "tfidf",
+                "Dense Semantic (MiniLM Cosine Similarity)": "dense",
+            }
+            retrieval_method = method_map[retrieval_method_label]
+
+            k_col, thresh_col = st.columns(2)
+            with k_col:
+                top_k = st.slider(
+                    "Top-k Passages",
+                    min_value=1,
+                    max_value=10,
+                    value=int(SETTINGS.retrieval_default_k),
+                    help="Number of candidate evidence passages to retrieve per query or claim.",
+                )
+            with thresh_col:
+                min_retrieval_thresh = st.slider(
+                    "Min Relevance Gate",
+                    min_value=0.0,
+                    max_value=0.80,
+                    value=0.0,
+                    step=0.05,
+                    help="Filter candidate chunks scoring below this threshold.",
+                )
+
+    # 3. Investigation Query & Answer Mode
+    with st.container(border=True):
+        st.markdown("**3. Query & Answer Audit**")
         question = st.text_input(
             "Query or Investigation Question",
             placeholder="e.g., What is the application deadline and fee requirement?",
@@ -85,7 +213,7 @@ def render_document_review(get_verifier_fn) -> None:
                 placeholder="Enter factual statements to verify...",
             )
 
-        submit_disabled = (not uploaded) or oversized or (not question.strip())
+        submit_disabled = (not doc_store) or (not question.strip()) or (chunk_overlap >= chunk_size)
         btn_col, _ = st.columns([1, 3])
         with btn_col:
             submitted = st.button("Prepare Answer & Claims", type="primary", disabled=submit_disabled, use_container_width=True)
@@ -94,33 +222,49 @@ def render_document_review(get_verifier_fn) -> None:
         if mode != "generate" and not (supplied_answer or "").strip():
             st.error("Please supply an answer text before proceeding.")
         else:
-            with st.spinner("Processing document, executing hybrid retrieval, and extracting claims..."):
+            with st.spinner("Processing document, dividing chunks, executing retrieval, and extracting claims..."):
                 try:
-                    output = run_pipeline(question, uploaded, answer=supplied_answer, mode=mode)
+                    docs_to_run = list(doc_store.values())
+                    doc_arg = docs_to_run[0] if len(docs_to_run) == 1 else docs_to_run
+
+                    t_prep = time.perf_counter()
+                    output = run_pipeline(
+                        question=question,
+                        doc=doc_arg,
+                        answer=supplied_answer,
+                        mode=mode,
+                        top_k=top_k,
+                        chunk_size=chunk_size,
+                        chunk_overlap=chunk_overlap,
+                        retrieval_method=retrieval_method,
+                        retrieval_min_threshold=min_retrieval_thresh,
+                    )
+                    prep_elapsed = time.perf_counter() - t_prep
                     st.session_state["pipeline_output"] = output
+                    st.session_state["prep_latency_s"] = prep_elapsed
                     st.session_state.pop("verified_output", None)
-                    st.success(f"Prepared {len(output.get('claims', []))} claim(s) from `{output.get('source', 'document')}`.")
+                    st.success(f"Prepared {len(output.get('claims', []))} claim(s) from {len(doc_store)} document(s) ({output.get('metadata', {}).get('chunk_count', 0)} chunks generated in {prep_elapsed:.2f}s).")
                 except Exception as exc:
                     st.error(f"Pipeline execution failed: {exc}")
 
     output = st.session_state.get("pipeline_output")
     if not output:
         render_empty_state(
-            title="No Active Document Loaded",
-            description="Upload a document above and enter a question to extract claims and initiate verification.",
-            hint="Supports PDF, TXT, and DOCX formats up to 25 MB. You can also run pre-configured scenarios in the Demo Centre.",
+            title="No Active Query Output",
+            description="Upload one or more documents above, set chunking and retrieval options, and enter a question to extract verifiable claims.",
+            hint=f"Supports multiple PDF, TXT, and DOCX files up to {max_upload_mb_str} MB each. You can also run pre-configured scenarios in the Demo Centre.",
         )
         return
 
-    # 2. Pipeline Decomposition View
+    # 4. Pipeline Decomposition & Chunk Preview View
     st.markdown("---")
-    st.markdown("**2. Extracted Claims & Retrieved Context**")
+    st.markdown("**4. Extracted Claims & Retrieved Context**")
 
     left_col, right_col = st.columns([1, 1], gap="large")
     with left_col:
         st.markdown("**Raw Answer**")
         st.container(border=True).write(output.get("raw_answer", ""))
-        st.caption(f"Source: `{output.get('source')}` | Chunks Indexed: {output.get('metadata', {}).get('chunk_count', 0)}")
+        st.caption(f"Source(s): `{output.get('source')}` | Chunks Indexed: {output.get('metadata', {}).get('chunk_count', 0)} | Chunk Size: {output.get('metadata', {}).get('chunk_size_words', 120)} words")
 
     with right_col:
         st.markdown("**Extracted Factual Claims**")
@@ -130,14 +274,28 @@ def render_document_review(get_verifier_fn) -> None:
                 st.markdown(f"**`{c['claim_id']}`** · {c['claim']}")
         else:
             if output.get("answer_status") == "no_evidence":
-                st.info("The document contains no evidence to answer this query. The pipeline abstains from fabricating claims.")
+                st.info("The document contains no evidence to answer this query. The query will be evaluated directly as a hypothesis claim when you click **'Verify Claims with Cross-Encoder'** below.")
             else:
-                st.warning("No discrete factual claims were extracted from the answer.")
+                st.warning("No discrete factual claims were extracted from the answer. Click **'Verify Claims with Cross-Encoder'** below to test the query directly against the evidence.")
+
+
+    # Chunk preview expander
+    chunks = output.get("chunks", [])
+    if chunks:
+        with st.expander(f"Inspect Generated Chunks ({len(chunks)} total chunks created)", expanded=False):
+            st.caption(f"Configured Chunk Size: {output.get('metadata', {}).get('chunk_size_words')} words | Overlap: {output.get('metadata', {}).get('chunk_overlap_words')} words")
+            for c in chunks[:5]:
+                cite = f"Page {c.get('page')}" if c.get('page') is not None else f"Paragraph {c.get('paragraph', 1)}"
+                st.markdown(f"**Chunk `{c.get('chunk_id')}`** · <span class='er-citation-tag'>{cite}</span> · `{c.get('source')}` ({c.get('word_count')} words)", unsafe_allow_html=True)
+                st.markdown(f"<div class='er-card-muted' style='font-size:0.84rem;'>{html.escape(c.get('text', ''))}</div>", unsafe_allow_html=True)
+            if len(chunks) > 5:
+                st.caption(f"... and {len(chunks) - 5} more chunks.")
 
     with st.expander(f"Retrieved Evidence Chunks ({len(output.get('retrieved_passages', []))})", expanded=False):
         for p in output.get("retrieved_passages", []):
             citation = format_citation(p)
-            st.markdown(f"<span class='er-citation-tag'>{html.escape(citation)}</span> · **Score {p.get('score', 0.0):.3f}**", unsafe_allow_html=True)
+            meth = p.get("retrieval_method", "retrieval")
+            st.markdown(f"<span class='er-citation-tag'>{html.escape(citation)}</span> · **Score {p.get('score', 0.0):.3f}** · <em>{html.escape(meth)}</em>", unsafe_allow_html=True)
             st.markdown(f"<div class='er-evidence-box'>{html.escape(p.get('text', ''))}</div>", unsafe_allow_html=True)
 
     warnings = output.get("warnings", [])
@@ -146,45 +304,96 @@ def render_document_review(get_verifier_fn) -> None:
             for w in warnings:
                 st.caption(f"• {w}")
 
-    # 3. Verification Execution Controls
+    # 5. Verification Execution Controls
     st.markdown("---")
-    st.markdown("**3. Claim Verification**")
-    
-    ctrl_col1, ctrl_col2 = st.columns([1, 1])
+    st.markdown("**5. Claim Verification Controls**")
+
+    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1, 1, 1])
     with ctrl_col1:
         enable_relevance = st.checkbox(
-            "Apply Relevance Gating (MiniLM pre-filter)",
+            "Apply Relevance Gating",
             value=SETTINGS.enable_relevance_gate,
             help="Filters candidate passages with semantic similarity < 0.30 before cross-encoder scoring.",
         )
     with ctrl_col2:
         use_calibration = st.checkbox(
-            "Enable Temperature-Scaled Calibration (member_b/calibration_artifact.json)",
-            value=False,
+            "Enable Temperature Calibration",
+            value=True,
             help="Applies fitted temperature scaling to raw cross-encoder logits.",
+        )
+    with ctrl_col3:
+        compare_baseline_mode = st.checkbox(
+            "Compare Baseline vs. Project Model",
+            value=False,
+            help="Run both models to automatically produce agreement and model comparison charts.",
         )
 
     verify_btn = st.button(
-        "Verify Claims with Member B",
+        "Verify Claims with Cross-Encoder",
         type="primary",
-        disabled=not output.get("verification_inputs"),
+        disabled=False,
         use_container_width=False,
+        help="Execute DeBERTa-v3 cross-encoder inference to verify groundedness against retrieved passages.",
     )
 
     if verify_btn:
         with st.spinner("Executing DeBERTa-v3 cross-encoder inference and numeric conflict checks..."):
             try:
-                cal_path = "member_b/calibration_artifact.json" if use_calibration else None
+                cal_path = "member_b/results/calibration_canonical_artifact.json" if use_calibration else None
                 engine = get_verifier_fn(calibration_file=cal_path)
+
+                # If no discrete claims were extracted from document (e.g. no evidence found),
+                # formulate the user's question as a hypothesis claim so the cross-encoder
+                # can explicitly test groundedness against the retrieved document context.
+                target_output = dict(output)
+                if not target_output.get("verification_inputs"):
+                    q = target_output.get("question", "").strip() or "User Inquiry"
+                    passages = target_output.get("retrieved_passages", [])
+                    evidence = [
+                        {
+                            "chunk_id": p.get("chunk_id"),
+                            "text": p.get("text", ""),
+                            "page": p.get("page"),
+                            "source": p.get("source"),
+                            "score": float(p.get("score", 0.0)),
+                            "paragraph": p.get("paragraph"),
+                        }
+                        for p in passages
+                    ]
+                    target_output["verification_inputs"] = [{
+                        "claim_id": "C1 (Hypothesis)",
+                        "claim": q,
+                        "text": q,
+                        "evidence": evidence,
+                        "passages": [p.get("text", "") for p in passages],
+                        "passage_refs": [],
+                    }]
+
+                t_verify = time.perf_counter()
                 verified = verify_pipeline_output(
-                    output,
+                    target_output,
                     engine=engine,
                     enable_relevance_gate=enable_relevance,
                 )
+                verify_elapsed = time.perf_counter() - t_verify
                 st.session_state["verified_output"] = verified
-                st.success("Claim verification completed successfully.")
+                st.session_state["verify_latency_s"] = verify_elapsed
+
+                if compare_baseline_mode:
+                    # Run verifier comparison variant
+                    alt_verified = verify_pipeline_output(
+                        target_output,
+                        engine=engine,
+                        enable_relevance_gate=not enable_relevance,
+                    )
+                    st.session_state["alt_verified_output"] = alt_verified
+                else:
+                    st.session_state.pop("alt_verified_output", None)
+
+                st.success(f"Claim verification completed in {verify_elapsed:.2f}s.")
             except Exception as exc:
                 st.error(f"Verification execution failed: {exc}")
+
 
     verified = st.session_state.get("verified_output")
     if not verified:
@@ -193,9 +402,9 @@ def render_document_review(get_verifier_fn) -> None:
     results = verified.get("verification_results", [])
     safe = compose_safe_answer(results)
 
-    # 4. Verification Summary
+    # 6. Verification Findings & Trust Summary
     st.markdown("---")
-    st.markdown("**4. Verification Findings & Trust Summary**")
+    st.markdown("**6. Verification Findings & Trust Summary**")
 
     counts = {
         "supported": sum(1 for r in results if r.get("status") == "supported"),
@@ -203,15 +412,36 @@ def render_document_review(get_verifier_fn) -> None:
         "conflicting": sum(1 for r in results if r.get("status") == "conflicting"),
         "insufficient": sum(1 for r in results if r.get("status") == "insufficient"),
     }
+    total_claims = len(results)
+    trust_pct = (counts["supported"] / total_claims * 100.0) if total_claims else 0.0
+    verdict_short_map = {
+        "answer": "Verified",
+        "answer_with_caveats": "Caveats",
+        "partial_answer": "Partial",
+        "partial_answer_with_caveats": "Partial*",
+        "abstain": "Abstain",
+    }
+    raw_verdict = safe["verdict"]
+    verdict_display = verdict_short_map.get(raw_verdict, raw_verdict.replace("_", " ").title())
+    prep_s = st.session_state.get("prep_latency_s")
+    ver_s = st.session_state.get("verify_latency_s")
 
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Supported", counts["supported"])
     m2.metric("Contradicted", counts["contradicted"])
     m3.metric("Conflicting", counts["conflicting"])
     m4.metric("Insufficient", counts["insufficient"])
-    m5.metric("Safe Policy Verdict", safe["verdict"].replace("_", " ").title())
+    m5.metric("Trust Score", f"{trust_pct:.0f}%")
+    m6.metric("Policy Verdict", verdict_display, help=f"Full policy decision: {raw_verdict.replace('_', ' ').title()}")
+    if prep_s is not None or ver_s is not None:
+        timing_parts = []
+        if prep_s is not None:
+            timing_parts.append(f"Prep & Retrieval: **{prep_s:.2f}s**")
+        if ver_s is not None:
+            timing_parts.append(f"NLI Verification: **{ver_s:.2f}s**")
+        st.caption(" · ".join(timing_parts) + f" · Claims Audited: **{total_claims}**")
 
-    # 5. Claim-Level Findings Cards
+    # 7. Claim-Level Findings Cards
     st.markdown("**Detailed Claim Findings**")
     for item in results:
         status = item.get("status", "insufficient")
@@ -234,7 +464,6 @@ def render_document_review(get_verifier_fn) -> None:
             if item.get("reason"):
                 st.caption(f"Analysis: {item.get('reason')}")
 
-            # Decisive evidence windows
             evidence_rows = item.get("evidence") or []
             if evidence_rows:
                 st.markdown("<div style='font-size:0.8rem; font-weight:600; color:#475569; margin-top:6px;'>Grounding Evidence:</div>", unsafe_allow_html=True)
@@ -254,23 +483,15 @@ def render_document_review(get_verifier_fn) -> None:
                         unsafe_allow_html=True,
                     )
             else:
-                st.caption("No decisive NLI evidence window met the threshold. Candidate passages are preserved for inspection.")
+                st.caption("No decisive NLI evidence window met the threshold. Candidate passages preserved for review:")
                 for cand in item.get("candidate_evidence", [])[:2]:
                     cite = format_citation(cand)
                     st.markdown(f"<span class='er-citation-tag'>{html.escape(cite)}</span> · <em>Candidate passage</em>", unsafe_allow_html=True)
                     st.markdown(f"<div class='er-evidence-box'>{html.escape(cand.get('text', ''))}</div>", unsafe_allow_html=True)
 
-            filtered_rows = item.get("filtered_evidence") or []
-            if filtered_rows:
-                with st.expander(f"Passages Filtered by Relevance Gate ({len(filtered_rows)})", expanded=False):
-                    for fe in filtered_rows:
-                        f_cite = format_citation(fe)
-                        st.caption(f"{f_cite} · {fe.get('source') or 'Source'}")
-                        st.write(fe.get("text", ""))
-
-    # 6. Before & After Safe Answer Composition
+    # 8. Verified Safe Answer Composition
     st.markdown("---")
-    st.markdown("**5. Verified Safe Answer Composition**")
+    st.markdown("**7. Verified Safe Answer Composition**")
 
     before_col, after_col = st.columns(2, gap="large")
     with before_col:
@@ -286,18 +507,149 @@ def render_document_review(get_verifier_fn) -> None:
         st.container(border=True).write(safe["answer"])
         st.caption(f"Composer Decision: **{safe['verdict'].replace('_', ' ').title()}**")
 
-    if safe["withheld_claims"]:
-        with st.expander(f"Detailed Justifications for Withheld Claims ({len(safe['withheld_claims'])})", expanded=False):
-            for w in safe["withheld_claims"]:
-                st.markdown(f"**{w['status'].title()}** — {w['claim']}")
-                if w.get("reason"):
-                    st.caption(w["reason"])
+    # 9. Automatic Result Graphs
+    st.markdown("---")
+    st.markdown(f"**8. Output Visualizations (Generated from {len(results)} Extracted Claims)**")
+    st.caption("Valid output-based charts computed directly from the current query result. Does not fabricate reference-grounded accuracy metrics.")
 
-    st.download_button(
-        "Download Audit Trail CSV",
-        data=generate_audit_csv(results),
-        file_name="evidence_review_audit.csv",
-        mime="text/csv",
-        use_container_width=False,
-    )
+    tab_g1, tab_g2, tab_g3, tab_g4 = st.tabs([
+        "Graph 1: Claim Confidence",
+        "Graph 2: Category Distribution",
+        "Graph 3: Evidence Distribution",
+        "Graphs 4 & 5: Model Comparison",
+    ])
+
+    with tab_g1:
+        st.markdown("##### Graph 1: Claim-Wise Confidence Scores")
+        fig1 = plot_claim_confidences(results)
+        g1_png = figure_to_png_bytes(fig1)
+        st.image(g1_png, use_container_width=True)
+        col_d1, col_t1 = st.columns([1, 2])
+        with col_d1:
+            st.download_button(
+                "Download Chart (PNG)",
+                data=g1_png,
+                file_name="claim_confidences.png",
+                mime="image/png",
+                key="dl_g1_png",
+            )
+        with col_t1:
+            with st.expander("View Data Table for Graph 1", expanded=False):
+                g1_df = pd.DataFrame([
+                    {"Claim ID": r.get("claim_id"), "Claim": r.get("claim"), "Status": r.get("status"), "Confidence": r.get("confidence")}
+                    for r in results
+                ])
+                render_safe_table(g1_df, use_container_width=True, hide_index=True)
+        plt.close(fig1)
+
+    with tab_g2:
+        st.markdown("##### Graph 2: Verification Status Category Distribution")
+        fig2 = plot_category_distribution(results)
+        g2_png = figure_to_png_bytes(fig2)
+        st.image(g2_png, use_container_width=True)
+        col_d2, col_t2 = st.columns([1, 2])
+        with col_d2:
+            st.download_button(
+                "Download Chart (PNG)",
+                data=g2_png,
+                file_name="category_distribution.png",
+                mime="image/png",
+                key="dl_g2_png",
+            )
+        with col_t2:
+            with st.expander("View Data Table for Graph 2", expanded=False):
+                g2_df = pd.DataFrame([{"Category": k.title(), "Count": v} for k, v in counts.items()])
+                render_safe_table(g2_df, use_container_width=True, hide_index=True)
+        plt.close(fig2)
+
+    with tab_g3:
+        st.markdown("##### Graph 3: Evidence Passage Distribution")
+        fig3 = plot_evidence_distribution(results)
+        g3_png = figure_to_png_bytes(fig3)
+        st.image(g3_png, use_container_width=True)
+        col_d3, col_t3 = st.columns([1, 2])
+        with col_d3:
+            st.download_button(
+                "Download Chart (PNG)",
+                data=g3_png,
+                file_name="evidence_distribution.png",
+                mime="image/png",
+                key="dl_g3_png",
+            )
+        with col_t3:
+            with st.expander("View Data Table for Graph 3", expanded=False):
+                g3_df = pd.DataFrame([
+                    {
+                        "Claim ID": r.get("claim_id"),
+                        "Supporting Passages": len(r.get("supporting_passages", [])),
+                        "Contradicting Passages": len(r.get("contradicting_passages", [])),
+                        "Candidate Passages": len(r.get("candidate_evidence", [])) or len(r.get("evidence", [])),
+                    }
+                    for r in results
+                ])
+                render_safe_table(g3_df, use_container_width=True, hide_index=True)
+        plt.close(fig3)
+
+    with tab_g4:
+        st.markdown("##### Graphs 4 & 5: Baseline vs. Proposed Model Comparison")
+        alt_verified = st.session_state.get("alt_verified_output")
+        if alt_verified:
+            alt_results = alt_verified.get("verification_results", [])
+            col_g4, col_g5 = st.columns(2)
+            with col_g4:
+                st.markdown("**Graph 4: Model Agreement Analysis**")
+                fig4 = plot_model_agreement(results, alt_results)
+                g4_png = figure_to_png_bytes(fig4)
+                st.image(g4_png, use_container_width=True)
+                st.download_button("Download Graph 4 (PNG)", g4_png, "model_agreement.png", "image/png", key="dl_g4")
+                plt.close(fig4)
+            with col_g5:
+                st.markdown("**Graph 5: Side-by-Side Per-Claim Confidence**")
+                fig5 = plot_individual_model_comparison(results, alt_results)
+                g5_png = figure_to_png_bytes(fig5)
+                st.image(g5_png, use_container_width=True)
+                st.download_button("Download Graph 5 (PNG)", g5_png, "model_comparison.png", "image/png", key="dl_g5")
+                plt.close(fig5)
+        else:
+            st.info("Check 'Compare Baseline vs. Project Model' under Verification Controls and re-verify to generate model agreement and per-claim comparison graphs.")
+
+    # 10. Audit Trail Export
+    st.markdown("---")
+    st.markdown("**Export Audit Records & Results**")
+    exp_col1, exp_col2, exp_col3 = st.columns(3)
+    with exp_col1:
+        st.download_button(
+            "Download Audit Trail CSV",
+            data=generate_audit_csv(results),
+            file_name="evidence_review_audit.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with exp_col2:
+        excel_bytes = generate_audit_excel(results)
+        if excel_bytes:
+            st.download_button(
+                "Download Audit Trail Excel (.xlsx)",
+                data=excel_bytes,
+                file_name="evidence_review_audit.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+        else:
+            st.caption("Excel export requires openpyxl.")
+    with exp_col3:
+        st.download_button(
+            "Download Audit Records JSON",
+            data=generate_audit_json(
+                results,
+                metadata={
+                    "query": output.get("question", ""),
+                    "verdict": safe.get("verdict", ""),
+                },
+            ),
+            file_name="evidence_review_audit.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+
 

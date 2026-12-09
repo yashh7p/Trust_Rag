@@ -40,7 +40,7 @@ def _resolve_upload_limit_bytes() -> int:
     1. MAX_UPLOAD_SIZE_BYTES (explicit byte override)
     2. MAX_UPLOAD_SIZE_MB (explicit MB override)
     3. Target is Vercel (VERCEL=1 or DEPLOYMENT_TARGET=vercel): 4 MB (enforces Vercel's 4.5 MB gateway ceiling)
-    4. Default: 25 MB for local workstations and general container deployments
+    4. Default: 1024 MB (1 GB) for local workstations and general container deployments
     """
     if os.getenv("MAX_UPLOAD_SIZE_BYTES"):
         try:
@@ -54,7 +54,7 @@ def _resolve_upload_limit_bytes() -> int:
             pass
     if os.getenv("VERCEL") or os.getenv("DEPLOYMENT_TARGET", "").lower() == "vercel":
         return 4 * 1024 * 1024
-    return 25 * 1024 * 1024
+    return 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -80,8 +80,16 @@ class Settings:
     relevance_model: str = os.getenv("RELEVANCE_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
     # File safeguards (Task 5)
     max_upload_size_bytes: int = _resolve_upload_limit_bytes()
-    max_pdf_pages: int = _int("MAX_PDF_PAGES", 100)
+    max_pdf_pages: int = _int("MAX_PDF_PAGES", 2000)
     supported_file_extensions: tuple[str, ...] = (".pdf", ".txt", ".docx")
+    # Dataset and Model Configuration
+    datasets_dir: str = os.getenv("DATASETS_DIR", "data")
+    baseline_model_name: str = os.getenv("BASELINE_MODEL_NAME", "cross-encoder/nli-deberta-v3-base")
+    finetuned_model_path: str = os.getenv("FINETUNED_MODEL_PATH", "models/finetuned")
+    active_model: str = os.getenv("ACTIVE_MODEL", "baseline")
+    high_confidence_threshold: float = _float("HIGH_CONFIDENCE_THRESHOLD", 0.80)
+    default_entailment_threshold: float = _float("DEFAULT_ENTAILMENT_THRESHOLD", 0.60)
+    default_contradiction_threshold: float = _float("DEFAULT_CONTRADICTION_THRESHOLD", 0.60)
 
 
 SETTINGS = Settings()

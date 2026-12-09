@@ -380,9 +380,14 @@ def test_empty_evidence_verifier_boundary(real_verification_engine):
     assert res["confidence"] == 0.0
 
 
-def test_file_size_rejection_boundary():
+def test_file_size_rejection_boundary(monkeypatch):
     """Documents exceeding max_upload_size_bytes must be rejected immediately."""
-    oversized = io.BytesIO(b"0" * (SETTINGS.max_upload_size_bytes + 1024))
+    import dataclasses
+    import src.ingestion as ing_mod
+
+    mock_settings = dataclasses.replace(SETTINGS, max_upload_size_bytes=1024)
+    monkeypatch.setattr(ing_mod, "SETTINGS", mock_settings)
+    oversized = io.BytesIO(b"0" * 2048)
     oversized.name = "giant_doc.txt"
     with pytest.raises(DocumentIngestionError, match="exceeds maximum allowed file size"):
         load_document(oversized)

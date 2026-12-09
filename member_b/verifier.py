@@ -1,4 +1,6 @@
 """End-to-end claim-level verifier used by Members A and C."""
+import re
+
 try:
     from .config import MODEL_NAME, DEFAULT_ENTAILMENT_THRESHOLD, DEFAULT_CONTRADICTION_THRESHOLD
     from .nli_model import NLIEngine
@@ -54,7 +56,7 @@ class VerificationEngine:
             self.nli.temperature = float(value)
             self.nli.is_calibrated = float(value) != 1.0
 
-    def verify_claim(self, claim, evidence_passages):
+    def _prepare_claim_pairs(self, claim, evidence_passages):
         if not isinstance(claim, str) or not claim.strip():
             raise ValueError("claim must be a non-empty string")
         if isinstance(evidence_passages, str):
@@ -77,6 +79,27 @@ class VerificationEngine:
                 **({"window_size": self.window_size} if self.window_size else {}),
                 **({"overlap": self.overlap} if self.overlap is not None else {}),
             )
+            # Add focused paragraph/sentence sub-windows for multi-sentence chunks so
+            # DeBERTa NLI is not diluted by unrelated sentences in the same chunk.
+            seen_w = {w["text"] for w in windows}
+            sub_texts = []
+            for para in re.split(r"\n\s*\n", text):
+                para = para.strip()
+                if para and len(para.split()) >= 4 and para not in seen_w:
+                    sub_texts.append(para)
+                    seen_w.add(para)
+            for sent in re.split(r"(?<=[.!?])\s+", text):
+                sent = sent.strip()
+                if sent and len(sent.split()) >= 4 and sent not in seen_w:
+                    sub_texts.append(sent)
+                    seen_w.add(sent)
+            for sub in sub_texts:
+                windows.append({
+                    "text": sub,
+                    "window_index": len(windows),
+                    "start_token": 0,
+                    "end_token": 0,
+                })
             passage = {
                 "chunk_id": chunk_id,
                 "page": item.get("page"),
@@ -85,30 +108,32 @@ class VerificationEngine:
                 "windows": windows,
             }
             normalized.append(passage)
+            passage_idx = len(normalized) - 1
             for window in windows:
                 all_pairs.append((window["text"], claim))  # premise first, hypothesis second
-                pair_metadata.append((len(normalized) - 1, window))
+                pair_metadata.append((passage_idx, window))
+        return normalized, all_pairs, pair_metadata
 
-        pair_predictions = self.nli.predict_pairs(all_pairs)
-        per_passage = []
+    def _finalize_claim(self, claim, normalized, pair_metadata, pair_predictions):
+        passage_rows = [[] for _ in normalized]
         all_window_results = []
-        for passage_index, passage in enumerate(normalized):
-            rows = []
-            for pred, (meta_passage_index, window) in zip(pair_predictions, pair_metadata):
-                if meta_passage_index == passage_index:
-                    row = {
-                        "window": window,
-                        "scores": pred["scores"],
-                        "logits": pred["logits"],
-                    }
-                    rows.append(row)
-                    all_window_results.append({
-                        "chunk_id": passage["chunk_id"],
-                        "page": passage["page"],
-                        "source": passage["source"],
-                        "window_text": window["text"],
-                        "scores": pred["scores"],
-                    })
+        for pred, (meta_passage_index, window) in zip(pair_predictions, pair_metadata):
+            passage = normalized[meta_passage_index]
+            passage_rows[meta_passage_index].append({
+                "window": window,
+                "scores": pred["scores"],
+                "logits": pred["logits"],
+            })
+            all_window_results.append({
+                "chunk_id": passage["chunk_id"],
+                "page": passage["page"],
+                "source": passage["source"],
+                "window_text": window["text"],
+                "scores": pred["scores"],
+            })
+
+        per_passage = []
+        for passage, rows in zip(normalized, passage_rows):
             best_entail = max(rows, key=lambda r: r["scores"]["entailment"], default=None)
             best_contra = max(rows, key=lambda r: r["scores"]["contradiction"], default=None)
             best_neutral = max(rows, key=lambda r: r["scores"]["neutral"], default=None)
@@ -185,15 +210,44 @@ class VerificationEngine:
             "window_scores": all_window_results,
         }
 
-    def verify_claims(self, claims, evidence_passages):
+    def verify_claim(self, claim, evidence_passages):
+        normalized, all_pairs, pair_metadata = self._prepare_claim_pairs(claim, evidence_passages)
+        pair_predictions = self.nli.predict_pairs(all_pairs)
+        return self._finalize_claim(claim, normalized, pair_metadata, pair_predictions)
+
+    def verify_claims_batch(self, claim_evidence_items):
+        """Verify multiple (claim, evidence_passages) items in a single batched NLI call."""
+        prepared = []
+        combined_pairs = []
+        slices = []
+        for claim, evidence_passages in claim_evidence_items:
+            normalized, pairs, pair_metadata = self._prepare_claim_pairs(claim, evidence_passages)
+            start = len(combined_pairs)
+            combined_pairs.extend(pairs)
+            end = len(combined_pairs)
+            prepared.append((claim, normalized, pair_metadata))
+            slices.append((start, end))
+
+        all_predictions = self.nli.predict_pairs(combined_pairs) if combined_pairs else []
         results = []
+        for (claim, normalized, pair_metadata), (start, end) in zip(prepared, slices):
+            results.append(
+                self._finalize_claim(claim, normalized, pair_metadata, all_predictions[start:end])
+            )
+        return results
+
+    def verify_claims(self, claims, evidence_passages):
+        items = []
+        claim_ids = []
         for idx, claim_item in enumerate(claims):
             if isinstance(claim_item, str):
                 claim_id, claim_text = f"claim_{idx+1}", claim_item
             else:
                 claim_id = claim_item.get("claim_id", f"claim_{idx+1}")
                 claim_text = claim_item.get("text", "")
-            result = self.verify_claim(claim_text, evidence_passages)
+            claim_ids.append(claim_id)
+            items.append((claim_text, evidence_passages))
+        results = self.verify_claims_batch(items)
+        for claim_id, result in zip(claim_ids, results):
             result["claim_id"] = claim_id
-            results.append(result)
         return results

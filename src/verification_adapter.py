@@ -1,6 +1,7 @@
 """Adapter between Member A's pipeline contract and Member B's verifier."""
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 from .config import SETTINGS
 
@@ -29,6 +30,29 @@ def create_relevance_checker(**kwargs):
     return RelevanceChecker(**kwargs)
 
 
+@lru_cache(maxsize=4)
+def _cached_relevance_checker(model_name: str, threshold: float):
+    return create_relevance_checker(model_name=model_name, threshold=threshold)
+
+
+def _normalize_evidence_item(item: dict) -> list[dict]:
+    evidence = item.get("evidence")
+    if evidence is None:
+        refs = item.get("passage_refs", [])
+        passages = item.get("passages", [])
+        evidence = []
+        for index, passage in enumerate(passages):
+            ref = refs[index] if index < len(refs) else {}
+            evidence.append({
+                "chunk_id": ref.get("chunk_id", f"chunk_{index+1}"),
+                "text": passage,
+                "page": ref.get("page"),
+                "source": ref.get("source"),
+                "paragraph": ref.get("paragraph"),
+            })
+    return evidence or []
+
+
 def verify_pipeline_output(pipeline_output: dict, engine=None,
                            enable_relevance_gate: bool | None = None,
                            relevance_checker=None) -> dict:
@@ -40,56 +64,88 @@ def verify_pipeline_output(pipeline_output: dict, engine=None,
     gate_enabled = SETTINGS.enable_relevance_gate if enable_relevance_gate is None else bool(enable_relevance_gate)
     checker = None
     if gate_enabled:
-        checker = relevance_checker or create_relevance_checker(
-            model_name=SETTINGS.relevance_model,
-            threshold=SETTINGS.relevance_threshold,
+        checker = relevance_checker or _cached_relevance_checker(
+            SETTINGS.relevance_model,
+            float(SETTINGS.relevance_threshold),
         )
 
-    verified = []
-    for item in pipeline_output.get("verification_inputs", []):
+    raw_items = list(pipeline_output.get("verification_inputs", []))
+    prepared_items = []
+    for idx, item in enumerate(raw_items):
         claim = item.get("claim") or item.get("text") or ""
-        evidence = item.get("evidence")
-        if evidence is None:
-            # Compatibility with earlier Member A draft, where passages and refs
-            # were kept in separate arrays.
-            refs = item.get("passage_refs", [])
-            passages = item.get("passages", [])
-            evidence = []
-            for index, passage in enumerate(passages):
-                ref = refs[index] if index < len(refs) else {}
-                evidence.append({
-                    "chunk_id": ref.get("chunk_id", f"chunk_{index+1}"),
-                    "text": passage,
-                    "page": ref.get("page"),
-                    "source": ref.get("source"),
-                    "paragraph": ref.get("paragraph"),
-                })
+        evidence = _normalize_evidence_item(item)
+        prepared_items.append((item.get("claim_id", f"C{idx+1}"), claim, evidence))
 
-        if gate_enabled and checker is not None:
-            filtered_to_use = []
-            filtered_out = []
-            scores = []
-            for p in (evidence or []):
-                p_text = p.get("text", "") if isinstance(p, dict) else str(p)
-                chk = checker.check(claim, p_text)
-                sim = float(chk.get("similarity", 0.0))
-                is_rel = bool(chk.get("is_relevant", False))
-                chunk_id = p.get("chunk_id") if isinstance(p, dict) else "unknown_chunk"
-                scores.append({"chunk_id": chunk_id, "similarity": sim, "is_relevant": is_rel})
-                if is_rel:
-                    filtered_to_use.append(p)
-                else:
-                    filtered_out.append(p)
-            evidence_for_verifier = filtered_to_use
+    # Batch relevance gating across all claims if checker supports check_batch
+    filtered_evidence_list = []
+    filtered_out_list = []
+    scores_list = []
+    if gate_enabled and checker is not None:
+        if callable(getattr(type(checker), "check_batch", None)):
+            all_rel_pairs = []
+            pair_slices = []
+            for _, claim, evidence in prepared_items:
+                start = len(all_rel_pairs)
+                for p in evidence:
+                    p_text = p.get("text", "") if isinstance(p, dict) else str(p)
+                    all_rel_pairs.append((claim, p_text))
+                pair_slices.append((start, len(all_rel_pairs)))
+            all_rel_checks = checker.check_batch(all_rel_pairs) if all_rel_pairs else []
+            for (_, _, evidence), (start, end) in zip(prepared_items, pair_slices):
+                filtered_to_use, filtered_out, scores = [], [], []
+                for p, chk in zip(evidence, all_rel_checks[start:end]):
+                    sim = float(chk.get("similarity", 0.0))
+                    is_rel = bool(chk.get("is_relevant", False))
+                    chunk_id = p.get("chunk_id") if isinstance(p, dict) else "unknown_chunk"
+                    scores.append({"chunk_id": chunk_id, "similarity": sim, "is_relevant": is_rel})
+                    if is_rel:
+                        filtered_to_use.append(p)
+                    else:
+                        filtered_out.append(p)
+                filtered_evidence_list.append(filtered_to_use)
+                filtered_out_list.append(filtered_out)
+                scores_list.append(scores)
         else:
-            evidence_for_verifier = evidence or []
-            filtered_out = []
-            scores = []
+            for _, claim, evidence in prepared_items:
+                filtered_to_use, filtered_out, scores = [], [], []
+                for p in evidence:
+                    p_text = p.get("text", "") if isinstance(p, dict) else str(p)
+                    chk = checker.check(claim, p_text)
+                    sim = float(chk.get("similarity", 0.0))
+                    is_rel = bool(chk.get("is_relevant", False))
+                    chunk_id = p.get("chunk_id") if isinstance(p, dict) else "unknown_chunk"
+                    scores.append({"chunk_id": chunk_id, "similarity": sim, "is_relevant": is_rel})
+                    if is_rel:
+                        filtered_to_use.append(p)
+                    else:
+                        filtered_out.append(p)
+                filtered_evidence_list.append(filtered_to_use)
+                filtered_out_list.append(filtered_out)
+                scores_list.append(scores)
+    else:
+        for _, _, evidence in prepared_items:
+            filtered_evidence_list.append(evidence)
+            filtered_out_list.append([])
+            scores_list.append([])
 
-        result = verifier.verify_claim(claim, evidence_for_verifier)
-        result["claim_id"] = item.get("claim_id", f"C{len(verified)+1}")
+    # Batch NLI verification across all claims when supported
+    if prepared_items and callable(getattr(type(verifier), "verify_claims_batch", None)):
+        batch_results = verifier.verify_claims_batch([
+            (claim, ev) for (_, claim, _), ev in zip(prepared_items, filtered_evidence_list)
+        ])
+    else:
+        batch_results = [
+            verifier.verify_claim(claim, ev)
+            for (_, claim, _), ev in zip(prepared_items, filtered_evidence_list)
+        ]
+
+    verified = []
+    for (claim_id, claim, evidence), evidence_for_verifier, filtered_out, scores, result in zip(
+        prepared_items, filtered_evidence_list, filtered_out_list, scores_list, batch_results
+    ):
+        result["claim_id"] = claim_id
         result["claim"] = claim
-        result["candidate_evidence"] = evidence or []
+        result["candidate_evidence"] = evidence
         result["filtered_evidence"] = filtered_out
         result["relevance_filter_applied"] = gate_enabled
         result["relevance_scores"] = scores

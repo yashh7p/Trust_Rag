@@ -37,5 +37,13 @@ build/
 *.egg-info/
 results/generated/
 
+# Datasets, Checkpoints & Training Artifacts
+data/external/
+data/raw/
+models/finetuned/
+checkpoints/
+runs/
+wandb/
+
 # Release distribution bundles
 *.zip

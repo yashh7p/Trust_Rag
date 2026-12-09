@@ -10,7 +10,8 @@ font = "sans serif"
 address = "0.0.0.0"
 port = 7860
 headless = true
-maxUploadSize = 25
+maxUploadSize = 1024
+maxMessageSize = 1024
 enableCORS = true
 enableXsrfProtection = true
 
